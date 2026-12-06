@@ -20,4 +20,4 @@ scraper = "0.24"
 
 [dev-dependencies]
 httpmock = "0.8"
-zip = { version = "4", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
