@@ -22,8 +22,6 @@ Install the stable Rust toolchain, then run this from the repository directory:
 cargo install --path .
 ```
 
-No API keys or required environment variables are needed.
-
 ## Use
 
 Start an interactive session:
