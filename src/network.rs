@@ -164,8 +164,8 @@ impl Http {
                 }
             }
             let r = response.ok_or("Request exhausted retries")?;
-            if method != Method::HEAD && matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308)
-            {
+            // HEAD follows redirects too, so an http or bare-domain shop URL still finds its feeds.
+            if matches!(r.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
                 if let Some(location) = r.headers().get(header::LOCATION) {
                     if redirect == 30 {
                         return Err("Exceeded 30 redirects".into());

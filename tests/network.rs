@@ -175,19 +175,24 @@ fn discovery_falls_back_to_body_and_homepage() {
     home.assert();
 }
 #[test]
-fn availability_uses_head_requests_default_headers_and_no_redirects() {
+fn availability_uses_head_requests_default_headers_and_follows_redirects() {
     let server = MockServer::start();
     let m = server.mock(|w, t| {
         w.method(HEAD)
             .path("/google.xml")
             .header("user-agent", REQUESTS_UA);
-        t.status(302).header("location", "/other");
+        t.status(301).header("location", "/https/google.xml");
+    });
+    let target = server.mock(|w, t| {
+        w.method(HEAD).path("/https/google.xml");
+        t.status(200);
     });
     let tmp = Temp::default();
     let log = Logger::new(&tmp.0.join("log"), false).unwrap();
     let store = shoptet_scraper::app::store_config(&server.base_url()).unwrap();
-    assert!(!available(&local(), &log, &store, FEEDS[1]));
+    assert!(available(&local(), &log, &store, FEEDS[1]));
     m.assert();
+    target.assert();
 }
 
 #[test]
