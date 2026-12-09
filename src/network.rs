@@ -9,12 +9,14 @@ use crate::{
 };
 use reqwest::{
     blocking::{Client, Response},
+    cookie::Jar,
     header, Method, Url,
 };
 use std::{
+    collections::HashMap,
     io::Read,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 type PeerPolicy = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
@@ -43,10 +45,13 @@ pub enum Session {
     Discovery,
     Feed,
 }
+/// Clients keyed by session and timeout; each session keeps one cookie jar.
+type Clients = Arc<Mutex<HashMap<(bool, u64), Client>>>;
 #[derive(Clone)]
 pub struct Http {
-    browser: Client,
-    feed: Client,
+    clients: Clients,
+    browser_jar: Arc<Jar>,
+    feed_jar: Arc<Jar>,
     policy: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     peer_policy: PeerPolicy,
 }
@@ -59,29 +64,46 @@ impl Http {
         url: impl Fn(&str) -> bool + Send + Sync + 'static,
         peer: impl Fn(std::net::IpAddr) -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
-        fn client(ua: &str, peer: &PeerPolicy) -> Result<Client> {
-            let mut headers = header::HeaderMap::new();
-            headers.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
-            headers.insert(
-                header::CONNECTION,
-                header::HeaderValue::from_static("keep-alive"),
-            );
-            Ok(Client::builder()
-                .user_agent(ua)
-                .default_headers(headers)
-                .cookie_store(true)
-                .pool_max_idle_per_host(100)
-                .redirect(reqwest::redirect::Policy::none())
-                .dns_resolver(Arc::new(GuardedResolver(Arc::clone(peer))))
-                .build()?)
-        }
-        let peer: PeerPolicy = Arc::new(peer);
         Ok(Self {
-            browser: client(BROWSER_UA, &peer)?,
-            feed: client(REQUESTS_UA, &peer)?,
+            clients: Clients::default(),
+            browser_jar: Arc::default(),
+            feed_jar: Arc::default(),
             policy: Arc::new(url),
-            peer_policy: peer,
+            peer_policy: Arc::new(peer),
         })
+    }
+    // A client-wide timeout limits the connect and each read, like the original
+    // requests timeout; a per-request one would cut off a large feed still arriving.
+    fn client(&self, session: Session, timeout: u64) -> Result<Client> {
+        let feed = matches!(session, Session::Feed);
+        let mut clients = self
+            .clients
+            .lock()
+            .map_err(|_| "HTTP client cache poisoned")?;
+        if let Some(client) = clients.get(&(feed, timeout)) {
+            return Ok(client.clone());
+        }
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::ACCEPT, header::HeaderValue::from_static("*/*"));
+        headers.insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("keep-alive"),
+        );
+        let client = Client::builder()
+            .user_agent(if feed { REQUESTS_UA } else { BROWSER_UA })
+            .default_headers(headers)
+            .cookie_provider(Arc::clone(if feed {
+                &self.feed_jar
+            } else {
+                &self.browser_jar
+            }))
+            .pool_max_idle_per_host(100)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(GuardedResolver(Arc::clone(&self.peer_policy))))
+            .timeout(Duration::from_secs(timeout))
+            .build()?;
+        clients.insert((feed, timeout), client.clone());
+        Ok(client)
     }
     pub fn fresh(&self) -> Result<Self> {
         let url = Arc::clone(&self.policy);
@@ -98,9 +120,10 @@ impl Http {
         timeout: u64,
         session: Session,
     ) -> Result<Response> {
-        let (client, retries, factor, statuses): (_, usize, f64, &[u16]) = match session {
-            Session::Discovery => (&self.browser, 3, 1.0, &[500, 502, 504, 408, 429]),
-            Session::Feed => (&self.feed, 5, 0.5, &[500, 502, 504]),
+        let client = self.client(session, timeout)?;
+        let (retries, factor, statuses): (usize, f64, &[u16]) = match session {
+            Session::Discovery => (3, 1.0, &[500, 502, 504, 408, 429]),
+            Session::Feed => (5, 0.5, &[500, 502, 504]),
         };
         let mut current = Url::parse(url)?;
         for redirect in 0..=30 {
@@ -109,11 +132,7 @@ impl Http {
             }
             let mut response = None;
             for attempt in 0..=retries {
-                match client
-                    .request(method.clone(), current.clone())
-                    .timeout(Duration::from_secs(timeout))
-                    .send()
-                {
+                match client.request(method.clone(), current.clone()).send() {
                     Ok(r) => {
                         if r.remote_addr().is_some_and(|a| !(self.peer_policy)(a.ip())) {
                             return Err("Refused unsafe peer address".into());

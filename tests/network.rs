@@ -266,3 +266,30 @@ fn a_name_resolving_to_a_refused_address_is_never_connected() {
         .is_err());
     m.assert_calls(0);
 }
+#[test]
+fn a_download_that_keeps_flowing_is_not_cut_off_by_the_timeout() {
+    // The timeout guards against a stalled server, like the original per-read timeout,
+    // so a large feed still arriving after the timeout must download completely.
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/universal.xml", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request);
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+            .unwrap();
+        for _ in 0..10 {
+            std::thread::sleep(Duration::from_millis(250));
+            socket.write_all(b"x").unwrap();
+        }
+    });
+    let mut body = vec![];
+    local()
+        .request(reqwest::Method::GET, &url, 1, Session::Feed)
+        .unwrap()
+        .read_to_end(&mut body)
+        .unwrap();
+    assert_eq!(body, b"xxxxxxxxxx");
+}
